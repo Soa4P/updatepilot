@@ -57,3 +57,22 @@ def test_the_readme_recipe_pins_the_base_commit() -> None:
     section = README[README.index("pull_request_target") :][:1800]
     assert "github.event.pull_request.base.sha" in section, "配方没有钉 base，等于照抄一份不安全的配置"
     assert "contents: read" in section, "review 模式不需要写仓库权限"
+
+
+def test_the_action_installs_with_pinned_dependencies() -> None:
+    """S-SEC-05: ``pip install git+…`` resolves deps at run time without a pin.
+
+    The constraint file covers both direct dependencies (neither has transitive
+    runtime deps); the install step must actually pass it.
+    """
+    constraints = (ROOT / "constraints.txt").read_text(encoding="utf-8")
+    assert "packaging==" in constraints
+    assert "PyYAML==" in constraints
+
+    install = next(
+        step
+        for step in ACTION["runs"]["steps"]
+        if "pip install" in (step.get("run") or "")
+    )
+    assert "--constraint" in install["run"]
+    assert "UPDATEPILOT_CONSTRAINTS" in (install.get("env") or {})

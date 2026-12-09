@@ -30,10 +30,13 @@ runs:
     - name: Install UpdatePilot
       # action_ref is the ref the caller used in `uses:`; interpolated via env,
       # not into the script text — action inputs are untrusted by convention.
+      # The constraint file pins the two direct dependencies so a run installs the
+      # reviewed bytes, not whatever the registries resolve that morning (S-SEC-05).
       shell: bash
       env:
         UPDATEPILOT_SOURCE: git+${{ github.server_url }}/${{ github.action_repository }}.git@${{ github.action_ref }}
-      run: pip install "$UPDATEPILOT_SOURCE"
+        UPDATEPILOT_CONSTRAINTS: ${{ github.action_path }}/constraints.txt
+      run: pip install --constraint "$UPDATEPILOT_CONSTRAINTS" "$UPDATEPILOT_SOURCE"
 
     - name: Run
       shell: bash
