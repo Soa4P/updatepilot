@@ -34,6 +34,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import egress
+
 MAX_DIFF_BYTES = 200_000
 MAX_DIFF_LINES = 4_000
 REQUEST_TIMEOUT = 90.0
@@ -470,7 +472,8 @@ def validate_base_url(base_url: str) -> str:
     return str(base_url).strip().rstrip("/")
 
 
-def _assert_routable_hostname(hostname: str) -> None:
+def _assert_routable_hostname(hostname: str) -> str:
+    """Resolve once and return the first public address to pin the connection to."""
     if not hostname:
         raise ReviewError("model endpoint missing hostname")
     try:
@@ -481,11 +484,15 @@ def _assert_routable_hostname(hostname: str) -> None:
         address = ipaddress.ip_address(info[4][0])
         if not address.is_global:
             raise ReviewError(f"model endpoint resolves to non-public address {address}")
+    for info in infos:
+        address = ipaddress.ip_address(info[4][0])
+        if address.version == 4:
+            return str(address)
+    return str(ipaddress.ip_address(infos[0][4][0]))
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+class _NoRedirect(egress.NoRedirect):
+    """Kept as a module-level name for the existing tests/importers."""
 
 
 def call_model(
@@ -504,7 +511,8 @@ def call_model(
     except UnicodeEncodeError as exc:
         raise ReviewError("API key contains non-ASCII characters (BOM/full-width?)") from exc
     base_url = validate_base_url(base_url)
-    _assert_routable_hostname(urllib.parse.urlparse(base_url).hostname or "")
+    hostname = urllib.parse.urlparse(base_url).hostname or ""
+    pinned_address = _assert_routable_hostname(hostname)
     payload = {
         "model": model,
         "messages": [
@@ -521,7 +529,7 @@ def call_model(
         method="POST",
     )
     try:
-        opener = _opener or urllib.request.build_opener(_NoRedirect())
+        opener = _opener or egress.pinned_opener(pinned_address, hostname)
         with opener.open(request, timeout=timeout) as response:
             status = getattr(response, "status", 0)
             # Cap the read: a hostile or misconfigured endpoint answering
