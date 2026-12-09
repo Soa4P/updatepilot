@@ -336,10 +336,29 @@ def collect_file_entries(
     return entries
 
 
-def plan_groups(entries: list[FileEntry], *, max_calls: int, max_files: int = 4,
-                max_bytes: int = 120_000) -> tuple[list[list[FileEntry]], list[FileEntry]]:
+def plan_groups(
+    entries: list[FileEntry],
+    *,
+    max_calls: int,
+    max_files: int = 4,
+    max_bytes: int = 120_000,
+    allow_partial: bool = False,
+) -> tuple[list[list[FileEntry]], list[FileEntry]]:
+    """Group files for one model call each; return the groups and what was left over.
+
+    ``allow_partial`` is for audit mode: a file capped by ``truncate`` used to be
+    marked ``fully_read=True`` and reviewed as if complete (S-UP-11). Audit still
+    reviews the capped prefix, but the entry keeps ``mode="partial"`` and the issue
+    discloses it; PR mode keeps the stricter fully-read-only rule.
+    """
+
+    def eligible(entry: FileEntry) -> bool:
+        if entry.fully_read and entry.mode == "full":
+            return True
+        return allow_partial and entry.mode == "partial"
+
     ranked = sorted(
-        (e for e in entries if e.fully_read and e.mode == "full"),
+        (e for e in entries if eligible(e)),
         key=lambda e: (0 if e.critical else 1, e.path),
     )
     groups: list[list[FileEntry]] = []

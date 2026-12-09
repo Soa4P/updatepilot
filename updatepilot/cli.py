@@ -352,6 +352,7 @@ def _audit(repo_root: Path) -> int:
     )
     entries: list[FileEntry] = []
     capped = 0
+    truncated_paths: list[str] = []
     root = repo_root.resolve()
     for rel in files:
         # Re-check at read time: the listing may be older than this loop, and a link
@@ -367,11 +368,20 @@ def _audit(repo_root: Path) -> int:
             max_bytes=MAX_FILE_BYTES, max_lines=MAX_FILE_LINES,
         )
         capped += was_capped
+        path = rel.as_posix()
+        if was_capped:
+            truncated_paths.append(path)
         entries.append(FileEntry(
-            path=rel.as_posix(), mode="full", content=content,
-            hunks="", fully_read=True,
+            path=path,
+            # A capped file is *not* fully read. It stays reviewable in audit mode
+            # (the prefix is real code), but the mode and the issue say so (S-UP-11).
+            mode="partial" if was_capped else "full",
+            reason="content cap: only the prefix was reviewed" if was_capped else "",
+            content=content, hunks="", fully_read=not was_capped,
         ))
-    groups, _leftovers = plan_groups(entries, max_calls=MAX_AUDIT_CALLS)
+    groups, leftovers = plan_groups(
+        entries, max_calls=MAX_AUDIT_CALLS, allow_partial=True
+    )
     _print(f"巡检 {len(entries)} 个文件，分 {len(groups)} 组（预算 {MAX_AUDIT_CALLS}）。")
     reviewed = review_file_groups(
         groups, api_key=api_key, model=options.model, base_url=options.base_url,
@@ -384,8 +394,12 @@ def _audit(repo_root: Path) -> int:
         now, "本轮巡检未做整体裁决——发现列表即产出（草稿，处置归维护者）。",
         None, fresh, previous_url=f"#{previous[0]}" if previous else None,
         scanned=len(entries),
+        truncated=truncated_paths,
+        over_budget=[e.path for e in leftovers],
     )
     note = f"，另 {capped} 个文件仅读了部分内容" if capped else ""
+    if leftovers:
+        note += f"，{len(leftovers)} 个文件超出本轮预算"
     _print(f"新发现 {sum(len(g['findings']) for g in fresh)} 条（去重后）{note}。")
     number = gh.create_issue(
         repo_root, title=audit_issue_title(now), body=body,

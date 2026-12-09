@@ -44,6 +44,32 @@ def test_load_coverage_normalises_and_tolerates_garbage(tmp_path: Path) -> None:
     assert load_coverage(tmp_path / "missing.json") == {}
 
 
+def test_malformed_missing_lines_is_not_fatal(tmp_path: Path) -> None:
+    """S-UP-12: an int (or bools/strings) used to raise TypeError out of review.
+
+    coverage.json is adopted input from the caller's CI; a malformed artifact must
+    degrade to "no annotation", not take the whole comment down.
+    """
+    odd = tmp_path / "coverage.json"
+    odd.write_text(
+        '{"files": {"src/app.py": {"missing_lines": 42},'
+        ' "src/b.py": {"missing_lines": [true, -1, 7, "9"]}}}',
+        encoding="utf-8",
+    )
+    cov = load_coverage(odd)
+    assert cov["src/app.py"]["missing"] == set()
+    assert cov["src/b.py"]["missing"] == {7}
+
+
+def test_an_oversized_coverage_file_is_skipped(tmp_path: Path, monkeypatch) -> None:
+    from updatepilot import coverage as module
+
+    monkeypatch.setattr(module, "MAX_COVERAGE_BYTES", 32)
+    path = tmp_path / "coverage.json"
+    path.write_text(_COVERAGE_JSON, encoding="utf-8")
+    assert load_coverage(path) == {}
+
+
 def test_annotation_counts_context_and_added_as_changed() -> None:
     """removed 行不在 b 侧（不可能"未覆盖"）；context+added 都计入变更行。"""
     coverage = {"src/app.py": {"missing": {11, 12}, "summary": {}}}

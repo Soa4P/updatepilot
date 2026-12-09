@@ -88,3 +88,36 @@ def test_registry_get_json_refuses_non_https(tmp_path: Path) -> None:
         _get_json("http://pypi.org/pypi/x/json")
     with pytest.raises(RegistryError, match="https"):
         _get_json("file:///etc/passwd")
+
+
+def test_audit_issue_discloses_partial_and_over_budget_files() -> None:
+    """S-UP-11: "scanned N files" must not read as full coverage when it was not."""
+    from updatepilot.audit import build_audit_issue
+
+    body = build_audit_issue(
+        "2026-12-10T00:00:00", "结论", None, [],
+        scanned=160,
+        truncated=["src/big.py"],
+        over_budget=["src/late.py", "src/later.py"],
+    )
+    assert "未完整覆盖" in body
+    assert "`src/big.py`" in body
+    assert "`src/late.py`" in body and "`src/later.py`" in body
+
+
+def test_plan_groups_only_includes_partial_when_audit_asks() -> None:
+    """PR mode keeps fully-read-only; audit mode reviews capped prefixes, labelled."""
+    from updatepilot.review import FileEntry, plan_groups
+
+    partial = FileEntry(path="a.py", mode="partial", content="x", fully_read=False)
+    full = FileEntry(path="b.py", mode="full", content="y", fully_read=True)
+
+    pr_groups, pr_left = plan_groups([partial, full], max_calls=5)
+    assert {e.path for group in pr_groups for e in group} == {"b.py"}
+    # Ineligible entirely: PR mode's existing "unread files" disclosure covers it,
+    # not the audit over-budget list.
+    assert pr_left == []
+
+    audit_groups, audit_left = plan_groups([partial, full], max_calls=5, allow_partial=True)
+    assert {e.path for group in audit_groups for e in group} == {"a.py", "b.py"}
+    assert audit_left == []
