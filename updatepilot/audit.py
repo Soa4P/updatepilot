@@ -128,6 +128,13 @@ def audit_issue_title(now_iso: str) -> str:
     return f"{AUDIT_TITLE_PREFIX} · {now_iso[:10]}"
 
 
+def _path_disclosure(label: str, paths: list[str], *, limit: int = 8) -> str:
+    """One bounded sentence naming which files the round could not fully cover."""
+    shown = "、".join(f"`{path}`" for path in paths[:limit])
+    more = f" 等 {len(paths)} 个" if len(paths) > limit else ""
+    return f"- {label}：{shown}{more}"
+
+
 def build_audit_issue(
     now_iso: str,
     verdict_summary: str,
@@ -136,9 +143,16 @@ def build_audit_issue(
     *,
     previous_url: str | None = None,
     scanned: int,
+    truncated: list[str] | None = None,
+    over_budget: list[str] | None = None,
 ) -> str:
     """Render the audit issue body: verdict, new findings (with dedupe sigs so
-    the next sweep can skip them), and provenance."""
+    the next sweep can skip them), and provenance.
+
+    ``truncated`` / ``over_budget`` are the files the round did not fully cover:
+    content caps and the per-round call budget. Both used to be silent, so a
+    "scanned N files" line read as full coverage when it was not (S-UP-11).
+    """
     lines = [
         f"## {AUDIT_TITLE_PREFIX} · {now_iso[:10]}",
         "",
@@ -148,6 +162,14 @@ def build_audit_issue(
         "发现为**草稿**，处置由维护者决定。已知的旧发现不在此重复"
         + (f"——上一份：{previous_url}" if previous_url else "") + "。",
     ]
+    truncated = truncated or []
+    over_budget = over_budget or []
+    if truncated or over_budget:
+        lines += ["", "### 本轮未完整覆盖", ""]
+        if truncated:
+            lines.append(_path_disclosure("内容超限、只审查了前缀", truncated))
+        if over_budget:
+            lines.append(_path_disclosure("超出本轮调用/分组预算、未送审", over_budget))
     if coverage_block:
         lines += ["", "### 覆盖面", "", coverage_block]
     if findings:

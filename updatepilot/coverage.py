@@ -16,6 +16,10 @@ from pathlib import Path
 
 from .inline import changed_lines_by_file
 
+#: The annotation is a convenience; a multi-hundred-MiB "coverage" file is not data
+#: worth loading into the bot. Real pytest-cov output is well under this.
+MAX_COVERAGE_BYTES = 8 * 1024 * 1024
+
 
 def load_coverage(path: Path) -> dict[str, dict]:
     """Parse a pytest-cov ``coverage.json`` into ``{file: {missing: set, summary}}``.
@@ -23,8 +27,14 @@ def load_coverage(path: Path) -> dict[str, dict]:
     Returns {} for anything unreadable/malformed — annotation is best-effort by
     contract. Paths in coverage.json are relative to the coverage run's cwd;
     keys are normalised to posix.
+
+    Everything here is adopted input from the caller's CI: a non-list
+    ``missing_lines`` used to raise ``TypeError`` out of the review path
+    (S-UP-12), which turned a malformed artifact into "no comment at all".
     """
     try:
+        if path.stat().st_size > MAX_COVERAGE_BYTES:
+            return {}
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
@@ -33,10 +43,19 @@ def load_coverage(path: Path) -> dict[str, dict]:
         return {}
     out: dict[str, dict] = {}
     for raw_path, info in files.items():
-        if not isinstance(info, dict):
+        if not isinstance(info, dict) or not isinstance(raw_path, str):
             continue
         norm = raw_path.replace("\\", "/")
-        missing = set(info.get("missing_lines") or [])
+        raw_missing = info.get("missing_lines")
+        if isinstance(raw_missing, list):
+            # Booleans are ints in Python; a ``true`` entry is not a line number.
+            missing = {
+                int(value)
+                for value in raw_missing
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0
+            }
+        else:
+            missing = set()
         summary = info.get("summary") if isinstance(info.get("summary"), dict) else {}
         out[norm] = {"missing": missing, "summary": summary}
     return out
