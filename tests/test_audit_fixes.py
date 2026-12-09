@@ -121,3 +121,40 @@ def test_plan_groups_only_includes_partial_when_audit_asks() -> None:
     audit_groups, audit_left = plan_groups([partial, full], max_calls=5, allow_partial=True)
     assert {e.path for group in audit_groups for e in group} == {"a.py", "b.py"}
     assert audit_left == []
+
+
+def test_a_diff_body_line_cannot_forge_a_deletion() -> None:
+    """S-UP-10: content `++ /dev/null` renders as `+++ /dev/null` in the hunk.
+
+    That used to make a live file look deleted (fully_read=True), skipping the
+    not-fully-read downgrade when ``git archive`` omitted it via export-ignore.
+    """
+    from updatepilot.review import diff_says_deleted
+
+    forged = (
+        "diff --git a/live.py b/live.py\n"
+        "--- a/live.py\n"
+        "+++ b/live.py\n"
+        "@@ -1 +1 @@\n"
+        "+++ /dev/null\n"
+    )
+    assert diff_says_deleted(forged) is False
+
+    real = (
+        "diff --git a/gone.py b/gone.py\n"
+        "deleted file mode 100644\n"
+        "--- a/gone.py\n"
+        "+++ /dev/null\n"
+        "@@ -1 +0,0 @@\n"
+        "-body\n"
+    )
+    assert diff_says_deleted(real) is True
+
+
+def test_base_url_error_never_echoes_the_value() -> None:
+    """S-UP-08: this message reaches the public PR comment's degraded summary."""
+    from updatepilot.review import ReviewError, validate_base_url
+
+    with pytest.raises(ReviewError) as caught:
+        validate_base_url("sk-live-not-a-url")
+    assert "sk-live" not in str(caught.value)

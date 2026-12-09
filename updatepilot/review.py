@@ -236,6 +236,27 @@ def split_diff_by_file(diff: str) -> dict[str, str]:
     return sections
 
 
+def diff_says_deleted(hunks: str) -> bool:
+    """Whether this diff section structurally deletes the file.
+
+    Only the *header* (before the first ``@@`` hunk) counts. Body lines are file
+    content: an added line ``++ /dev/null`` renders as ``+++ /dev/null``, and the
+    old check searched the whole section for that substring — so a live file could
+    be declared "deleted" (``fully_read=True``), skipping the not-fully-read
+    downgrade whenever ``git archive`` had omitted it via ``export-ignore``
+    (S-UP-10). Git's own deletion signals are ``deleted file mode`` and the
+    ``+++ /dev/null`` header line.
+    """
+    for line in hunks.splitlines():
+        if line.startswith("@@"):
+            return False
+        if line.startswith("deleted file mode"):
+            return True
+        if line == "+++ /dev/null":
+            return True
+    return False
+
+
 @dataclass
 class FileEntry:
     path: str
@@ -315,7 +336,7 @@ def collect_file_entries(
             # "-" lines would match the "\n--- a/…" header every real diff section
             # carries, classifying EVERY tree-missing file as deleted and
             # defeating the not-fully-read downgrade.
-            deleted = "\n+++ /dev/null" in hunks_by_path.get(path, "")
+            deleted = diff_says_deleted(hunks_by_path.get(path, ""))
             entries.append(FileEntry(
                 path=path, mode="diff_only",
                 reason="" if deleted else "PR 侧文件缺失",
@@ -441,7 +462,11 @@ Use an empty findings array when a file is clean. Do NOT output an overall verdi
 def validate_base_url(base_url: str) -> str:
     parsed = urllib.parse.urlparse(str(base_url).strip())
     if parsed.scheme != "https" or not parsed.hostname:
-        raise ReviewError(f"model base URL must be https with a hostname (got {base_url!r})")
+        # Never echo the value: ``base_url_env`` may point at an env var whose
+        # content is a secret, and this message reaches the degraded summary that
+        # is rendered into a PR comment (S-UP-08). "Invalid" is actionable; the
+        # value in a public comment is a leak.
+        raise ReviewError("model base URL must be https with a hostname")
     return str(base_url).strip().rstrip("/")
 
 
