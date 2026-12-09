@@ -17,6 +17,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import egress
+
 USER_AGENT = "updatepilot/1.0 (+https://github.com/Soa4P/updatepilot)"
 REQUEST_TIMEOUT = 30.0
 #: Response cap: a registry (or something impersonating one) answering gigabytes
@@ -37,8 +39,8 @@ class RegistryError(RuntimeError):
     """The registry could not be consulted; the planner skips this dependency."""
 
 
-def _assert_routable_hostname(hostname: str) -> None:
-    """Resolve once, refuse anything not globally routable (mirrors review.model)."""
+def _assert_routable_hostname(hostname: str) -> str:
+    """Resolve once, refuse anything not globally routable, return the pinned IP."""
     if not hostname:
         raise RegistryError("registry endpoint missing hostname")
     try:
@@ -49,11 +51,25 @@ def _assert_routable_hostname(hostname: str) -> None:
         address = ipaddress.ip_address(info[4][0])
         if not address.is_global:
             raise RegistryError(f"registry resolves to non-public address {address}")
+    for info in infos:
+        address = ipaddress.ip_address(info[4][0])
+        if address.version == 4:
+            return str(address)
+    return str(ipaddress.ip_address(infos[0][4][0]))
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+class _NoRedirect(egress.NoRedirect):
+    """Kept as a module-level name for the existing tests/importers."""
+
+
+def _opener_for(hostname: str):
+    """Pinned transport: TCP to the vetted address, TLS against the hostname."""
+    address = _assert_routable_hostname(hostname)
+    return urllib.request.build_opener(
+        _NoRedirect(),
+        egress.PinnedHTTPSHandler(egress.pinned_connection_class(address, hostname)),
+        urllib.request.ProxyHandler({}),
+    )
 
 
 def _get_json(url: str) -> dict | list | None:
@@ -61,12 +77,11 @@ def _get_json(url: str) -> dict | list | None:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or not parsed.hostname:
         raise RegistryError(f"registry URL must be https with a hostname: {url!r}")
-    _assert_routable_hostname(parsed.hostname)
     request = urllib.request.Request(
         url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
     )
     try:
-        opener = urllib.request.build_opener(_NoRedirect())
+        opener = _opener_for(parsed.hostname)
         with opener.open(request, timeout=REQUEST_TIMEOUT) as response:
             raw = response.read(MAX_RESPONSE_BYTES)
     except urllib.error.HTTPError as exc:
@@ -108,10 +123,9 @@ def github_action_latest(action: str, token: str | None) -> str | None:
         headers["Authorization"] = f"Bearer {token}"
     url = _GH_TAGS.format(owner=urllib.parse.quote(owner), repo=urllib.parse.quote(repo))
     parsed = urllib.parse.urlparse(url)
-    _assert_routable_hostname(parsed.hostname)
     request = urllib.request.Request(url, headers=headers)
     try:
-        opener = urllib.request.build_opener(_NoRedirect())
+        opener = _opener_for(parsed.hostname)
         with opener.open(request, timeout=REQUEST_TIMEOUT) as response:
             raw = response.read(MAX_RESPONSE_BYTES)
     except urllib.error.HTTPError as exc:
@@ -268,10 +282,9 @@ def github_latest_release_notes(slug: str, token: str | None) -> str | None:
         headers["Authorization"] = f"Bearer {token}"
     url = _GH_RELEASE.format(owner=urllib.parse.quote(owner), repo=urllib.parse.quote(repo))
     parsed = urllib.parse.urlparse(url)
-    _assert_routable_hostname(parsed.hostname)
     request = urllib.request.Request(url, headers=headers)
     try:
-        opener = urllib.request.build_opener(_NoRedirect())
+        opener = _opener_for(parsed.hostname)
         with opener.open(request, timeout=REQUEST_TIMEOUT) as response:
             raw = response.read(MAX_RESPONSE_BYTES)
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
