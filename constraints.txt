@@ -1,0 +1,9 @@
+# Runtime pins for the composite action (S-SEC-05).
+#
+# `pip install git+…@<ref>` resolves direct and transitive dependencies at run time,
+# so the bytes that execute in a caller's workflow are not the bytes anyone reviewed.
+# The package has exactly two direct dependencies and neither has further runtime
+# dependencies, so a flat constraint file is enough; the install step passes it with
+# `--constraint`.
+packaging==26.3
+PyYAML==6.0.3
