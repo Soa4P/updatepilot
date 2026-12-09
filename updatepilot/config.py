@@ -8,6 +8,7 @@ optional — the defaults below are the documented behaviour.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,31 @@ from typing import Any
 import yaml
 
 CONFIG_PATH = ".github/updatepilot.yml"
+
+#: Env-var references in the config are *names*, never values. Restricting the shape
+#: keeps a typo from silently resolving to nothing, and the deny list keeps the config
+#: from nominating a credential that belongs to the caller (``GITHUB_TOKEN``, cloud
+#: metadata tokens, registry auth) as the AI key — a review bot must not be able to
+#: exfiltrate the CI identity to a third-party model endpoint (S-UP-08).
+_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_FORBIDDEN_ENV_PREFIXES = (
+    "GITHUB_", "GH_", "ACTIONS_", "AWS_", "AZURE_", "GOOGLE_", "GCP_",
+    "DOCKER_", "NPM_", "NODE_AUTH_TOKEN", "SSH_", "GPG_", "VAULT_",
+)
+_FORBIDDEN_ENV_EXACT = frozenset(
+    {"CI", "GITHUB_TOKEN", "GH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+     "ACTIONS_RUNTIME_TOKEN", "NPM_TOKEN", "DOCKER_AUTH_CONFIG"}
+)
+
+
+def _check_env_reference(label: str, value: str, errors: list[str]) -> None:
+    if not _ENV_NAME.match(value):
+        errors.append(f"review.{label}: 必须是环境变量名（大写字母/数字/下划线），不是值")
+        return
+    if value in _FORBIDDEN_ENV_EXACT or value.startswith(_FORBIDDEN_ENV_PREFIXES):
+        errors.append(
+            f"review.{label}: {value} 属于调用方/CI 凭据，不能作为模型调用的环境变量"
+        )
 
 #: Ecosystems with a manifest reader and a registry. Unknown keys are reported as
 #: errors rather than silently ignored (a typo'd ecosystem name must not look like
@@ -176,11 +202,15 @@ def _merge_review(raw: Any, errors: list[str]) -> ReviewConfig:
     for key in raw:
         if key not in known:
             errors.append(f"review.{key}: 未知字段（可用：{', '.join(sorted(known))}）")
+    base_url_env = str(raw.get("base_url_env", base.base_url_env))
+    api_key_env = str(raw.get("api_key_env", base.api_key_env))
+    _check_env_reference("base_url_env", base_url_env, errors)
+    _check_env_reference("api_key_env", api_key_env, errors)
     cfg = ReviewConfig(
         model=str(raw.get("model", base.model)),
-        base_url_env=str(raw.get("base_url_env", base.base_url_env)),
+        base_url_env=base_url_env,
         default_base_url=str(raw.get("default_base_url", base.default_base_url)),
-        api_key_env=str(raw.get("api_key_env", base.api_key_env)),
+        api_key_env=api_key_env,
         max_tokens=int(raw.get("max_tokens", base.max_tokens)),
         retry_max_tokens=int(raw.get("retry_max_tokens", base.retry_max_tokens)),
         file_max_tokens=int(raw.get("file_max_tokens", base.file_max_tokens)),

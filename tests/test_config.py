@@ -39,6 +39,25 @@ def test_unsupported_ecosystem_is_an_error(tmp_path: Path) -> None:
         load_config(tmp_path)
 
 
+def test_a_ci_credential_cannot_be_nominated_as_the_model_key(tmp_path: Path) -> None:
+    """S-UP-08: config must not be able to send the caller's token to the model."""
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github" / "updatepilot.yml").write_text(
+        "review:\n  api_key_env: GITHUB_TOKEN\n", encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match="凭据"):
+        load_config(tmp_path)
+
+
+def test_env_references_must_be_names_not_values(tmp_path: Path) -> None:
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github" / "updatepilot.yml").write_text(
+        'review:\n  base_url_env: "sk-live-abc123"\n', encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match="环境变量名"):
+        load_config(tmp_path)
+
+
 def test_cargo_is_a_supported_ecosystem_now(tmp_path: Path) -> None:
     """cargo moved off the roadmap: it has a manifest reader and a registry.
 
