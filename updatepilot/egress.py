@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import http.client
 import socket
+import ssl
 import urllib.request
 
 
@@ -29,6 +30,10 @@ def pinned_connection_class(address: str, hostname: str) -> type[http.client.HTT
     """An ``HTTPSConnection`` that dials ``address`` but validates ``hostname``."""
 
     class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+        # Set by http.client at runtime but absent from its type stubs.
+        source_address: tuple[str, int] | None
+        _context: ssl.SSLContext
+
         def connect(self) -> None:
             self.sock = socket.create_connection(
                 (address, self.port), self.timeout, self.source_address
