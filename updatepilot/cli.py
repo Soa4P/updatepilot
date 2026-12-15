@@ -28,7 +28,7 @@ from .audit import (
     collect_audit_files,
     filter_new_findings,
 )
-from .bumper import BumpError, apply_edits
+from .bumper import BumpError, PlanStaleError, apply_edits
 from .config import (
     MAX_FILE_BYTES,
     MAX_FILE_LINES,
@@ -193,88 +193,138 @@ def _branch_tree(cwd: Path, branch: str, temp_dir: Path) -> Path:
 
 def _scan(repo_root: Path) -> int:
     config = load_config(repo_root)
-    report = _scan_report(repo_root, config)
-    attach_release_notes(report, github_token=os.environ.get("GITHUB_TOKEN"))
-    _render_report(report)
     api_key = resolve_api_key(config.review)
     options = _review_options(config, api_key)
     # Dry-run must not need the network: `default_branch` fetches, and a scan that
     # cannot reach GitHub should still show the plan it *would* open (measured — it
     # printed "git fetch origin… failed" and then "0 PRs", which reads like success).
-    base_branch = "" if config.dry_run else gh.default_branch(repo_root)
-    opened: list[tuple[int, str]] = []
-    publish_failures: list[str] = []
+    base_branch = ""
+    if not config.dry_run:
+        base_branch = gh.default_branch(repo_root)
+        # Scan the same base commit the per-PR worktrees will start from; otherwise
+        # the plan's scan commit/digests would describe an older tree.
+        gh.checkout_base(repo_root)
 
-    for planned in report.planned:
-        if config.dry_run:
+    report = _scan_report(repo_root, config)
+    attach_release_notes(report, github_token=os.environ.get("GITHUB_TOKEN"))
+    _render_report(report)
+    if config.dry_run:
+        for planned in report.planned:
             _print(f"[dry-run] would open: {planned.title}")
-            continue
-        try:
-            gh.checkout_base(repo_root)
-            touched = apply_edits(repo_root, planned)
-            gh.create_branch_and_commit(repo_root, planned.branch, planned.title, touched)
-            number = gh.open_pr(
-                repo_root,
-                title=planned.title,
-                body="\n".join(planned.body_lines),
-                branch=planned.branch,
-                base=base_branch,
-            )
-        except (GitError, BumpError) as exc:
-            _print(f"⚠ {planned.title}: {exc}")
-            continue
-        verdict = "needs_review"
-        if api_key:
-            diff = _diff_of_edits(repo_root, planned, base_branch)
-            # Review the PUSHED branch content, not the working tree: between
-            # this PR's commit and the review, nothing may silently drift — and
-            # the next loop iteration's checkout_base would reset the tree.
-            with tempfile.TemporaryDirectory() as temp:
-                try:
-                    tree = _branch_tree(repo_root, planned.branch, Path(temp))
-                except TreeTooLargeError as exc:
-                    # A tree we refuse to unpack is still a PR we opened: say so on the
-                    # PR rather than leaving it silently unreviewed.
-                    _print(f"⚠ {planned.title}: 审查树超出限额，已跳过审查（{exc}）")
-                    tree = None
-                if tree is not None:
-                    review = review_target(
-                        ReviewTarget(
-                            diff=diff,
-                            changed_files=sorted(planned.edits),
-                            tree_root=tree,
+        _print(f"完成：dry-run 计划 {len(report.planned)} 个 PR。")
+        return 0
+
+    opened: list[tuple[int, str]] = []
+    opened_branches: set[str] = set()
+    create_failures: list[str] = []
+    publish_failures: list[str] = []
+    rescans = 0
+    stale: PlanStaleError | None = None
+
+    while True:
+        stale = None
+        for planned in report.planned:
+            if planned.branch in opened_branches:
+                continue
+            # Each PR gets a fresh detached worktree at the base commit (U-02):
+            # leftover changes from a failed PR can never leak into the next one,
+            # and a failure removes only that PR's worktree.
+            try:
+                with tempfile.TemporaryDirectory(prefix="updatepilot-pr-") as temp:
+                    worktree = Path(temp) / "worktree"
+                    gh.add_worktree(repo_root, worktree, base_branch)
+                    try:
+                        touched = apply_edits(worktree, planned)
+                        gh.create_branch_and_commit(
+                            worktree, planned.branch, planned.title, touched
+                        )
+                        number = gh.open_pr(
+                            repo_root,
                             title=planned.title,
                             body="\n".join(planned.body_lines),
-                        ),
-                        options,
-                    )
-                    verdict = review["verdict"]
-                    comment = render_verdict(review)
-                else:
-                    comment = (
-                        "本 PR 未经过 AI 审查：待审代码树超出审查限额（文件数/单文件/总量）。"
-                        "请人工审查，或拆分本 PR。"
-                    )
-        else:
-            comment = "未配置审查模型 key；本 PR 未经过 AI 审查，请人工审查。"
-        try:
-            gh.comment_on_pr(repo_root, number, comment)
-            gh.label_pr(repo_root, number, verdict_label(verdict),
-                        LABEL_COLORS[verdict_label(verdict)])
-        except GitError as exc:
-            # A warning here used to be the whole handling: the job stayed green, the PR
-            # said "pre-reviewed" in its body, and no comment or label existed to check
-            # (audit S-UP-04). The publish half is the deliverable, so failing it fails
-            # the run — after the remaining PRs have been given their chance.
-            _print(f"⚠ PR #{number} 评论/打标失败：{exc}")
-            publish_failures.append(f"#{number}: {exc}")
-        opened.append((number, verdict))
+                            branch=planned.branch,
+                            base=base_branch,
+                        )
+                        verdict = "needs_review"
+                        if api_key:
+                            diff = _diff_of_edits(worktree, planned, base_branch)
+                            # Review the PUSHED branch content, not the working tree.
+                            with tempfile.TemporaryDirectory() as review_temp:
+                                try:
+                                    tree = _branch_tree(
+                                        worktree, planned.branch, Path(review_temp)
+                                    )
+                                except TreeTooLargeError as exc:
+                                    # A tree we refuse to unpack is still a PR we opened:
+                                    # say so on the PR rather than leaving it unreviewed.
+                                    _print(
+                                        f"⚠ {planned.title}: 审查树超出限额，已跳过审查（{exc}）"
+                                    )
+                                    tree = None
+                                if tree is not None:
+                                    review = review_target(
+                                        ReviewTarget(
+                                            diff=diff,
+                                            changed_files=sorted(planned.edits),
+                                            tree_root=tree,
+                                            title=planned.title,
+                                            body="\n".join(planned.body_lines),
+                                        ),
+                                        options,
+                                    )
+                                    verdict = review["verdict"]
+                                    comment = render_verdict(review)
+                                else:
+                                    comment = (
+                                        "本 PR 未经过 AI 审查：待审代码树超出审查限额（文件数/单文件/总量）。"
+                                        "请人工审查，或拆分本 PR。"
+                                    )
+                        else:
+                            comment = "未配置审查模型 key；本 PR 未经过 AI 审查，请人工审查。"
+                    finally:
+                        gh.remove_worktree(repo_root, worktree)
+            except PlanStaleError as exc:
+                _print(f"⚠ 计划已过期，重新扫描：{planned.title}: {exc}")
+                stale = exc
+                break
+            except (GitError, BumpError) as exc:
+                _print(f"⚠ {planned.title}: {exc}")
+                create_failures.append(f"{planned.title}: {exc}")
+                continue
+
+            try:
+                gh.comment_on_pr(repo_root, number, comment)
+                gh.label_pr(repo_root, number, verdict_label(verdict),
+                            LABEL_COLORS[verdict_label(verdict)])
+            except GitError as exc:
+                # A warning here used to be the whole handling: the job stayed green, the PR
+                # said "pre-reviewed" in its body, and no comment or label existed to check
+                # (audit S-UP-04). The publish half is the deliverable, so failing it fails
+                # the run — after the remaining PRs have been given their chance.
+                _print(f"⚠ PR #{number} 评论/打标失败：{exc}")
+                publish_failures.append(f"#{number}: {exc}")
+            opened.append((number, verdict))
+            opened_branches.add(planned.branch)
+
+        if stale is not None and rescans < 2:
+            rescans += 1
+            _print("重新扫描依赖清单（计划与磁盘不一致）…")
+            report = _scan_report(repo_root, config)
+            attach_release_notes(report, github_token=os.environ.get("GITHUB_TOKEN"))
+            _render_report(report)
+            continue
+        if stale is not None:
+            create_failures.append(f"计划持续过期：{stale}")
+        break
+
     _print(f"完成：{len(opened)} 个 PR 已开出并附审查。")
+    if create_failures:
+        _print(f"✗ {len(create_failures)} 个计划的 PR 创建失败（工作流按失败处理）："
+               + "；".join(create_failures))
     if publish_failures:
         _print(f"✗ {len(publish_failures)} 个 PR 的审查结论没有发布成功（工作流按失败处理）："
                + "；".join(publish_failures))
-        return 1
-    return 0
+    return 1 if create_failures or publish_failures else 0
 
 
 def _review(repo_root: Path) -> int:

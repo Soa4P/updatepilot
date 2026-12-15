@@ -73,6 +73,26 @@ def checkout_base(cwd: Path) -> None:
     _run(["git", "checkout", "--detach", f"origin/{branch}", "--quiet"], cwd=cwd)
 
 
+def fetch_origin(cwd: Path) -> None:
+    """Refresh remote-tracking refs once before creating per-PR worktrees."""
+    _run(["git", "fetch", "origin", "--quiet"], cwd=cwd)
+
+
+def add_worktree(cwd: Path, path: Path, base: str) -> str:
+    """Create an isolated detached worktree at ``origin/<base>``; return its SHA."""
+    base = validate_branch(base)
+    head = _run(["git", "rev-parse", f"origin/{base}"], cwd=cwd).stdout.strip()
+    if not head:
+        raise GitError(f"could not resolve origin/{base}")
+    _run(["git", "worktree", "add", "--detach", "--force", str(path), head], cwd=cwd)
+    return head
+
+
+def remove_worktree(cwd: Path, path: Path) -> None:
+    """Best-effort removal of a temporary worktree (never touches the PR branch)."""
+    _run(["git", "worktree", "remove", "--force", str(path)], cwd=cwd, check=False)
+
+
 def create_branch_and_commit(
     cwd: Path,
     branch: str,
