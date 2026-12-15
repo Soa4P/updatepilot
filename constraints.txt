@@ -6,4 +6,4 @@
 # dependencies, so a flat constraint file is enough; the install step passes it with
 # `--constraint`.
 packaging==26.3
-PyYAML==6.0.3
+PyYAML==6.0.4

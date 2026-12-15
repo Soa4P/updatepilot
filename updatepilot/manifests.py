@@ -65,7 +65,7 @@ def read_pip_pins(repo_root: Path, manifest: str) -> list[PinnedDependency]:
     if not path.is_file():
         return []
     pins: list[PinnedDependency] = []
-    for lineno, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8-sig", errors="replace").splitlines(), start=1):
         line = raw.rstrip("\n")
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -118,7 +118,7 @@ def read_action_refs(repo_root: Path, manifests: list[str]) -> list[PinnedDepend
     pins: list[PinnedDependency] = []
     for path in iter_workflow_files(repo_root, manifests):
         rel = path.relative_to(repo_root).as_posix()
-        for lineno, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+        for lineno, raw in enumerate(path.read_text(encoding="utf-8-sig", errors="replace").splitlines(), start=1):
             match = _ACTIONS_USE.match(raw.rstrip("\n"))
             if not match:
                 continue
@@ -174,7 +174,7 @@ def read_npm_pins(repo_root: Path, manifest: str) -> list[PinnedDependency]:
     path = repo_root / manifest
     if not path.is_file():
         return []
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
     pins: list[PinnedDependency] = []
     # Block-scope tracking: scope opens when "dependencies"/"devDependencies"
     # opens (depth increases on that line) and closes when depth drops back
@@ -257,7 +257,7 @@ def read_cargo_pins(repo_root: Path, manifest: str) -> list[PinnedDependency]:
     path = repo_root / manifest
     if not path.is_file():
         return []
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
     pins: list[PinnedDependency] = []
     table = ""
     sub_entry = ""
