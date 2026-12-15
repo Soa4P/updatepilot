@@ -28,7 +28,13 @@ from .audit import (
     collect_audit_files,
     filter_new_findings,
 )
-from .bumper import BumpError, PlanStaleError, apply_edits
+from .bumper import (
+    BumpError,
+    PlanStaleError,
+    RollbackIncompleteError,
+    apply_edits,
+    preserve_recovery_artifacts,
+)
 from .config import (
     MAX_FILE_BYTES,
     MAX_FILE_LINES,
@@ -234,7 +240,21 @@ def _scan(repo_root: Path) -> int:
                     worktree = Path(temp) / "worktree"
                     gh.add_worktree(repo_root, worktree, base_branch)
                     try:
-                        touched = apply_edits(worktree, planned)
+                        try:
+                            touched = apply_edits(worktree, planned)
+                        except RollbackIncompleteError as exc:
+                            # The worktree is about to be removed; copy the preserved
+                            # originals + manifest to a persistent recovery directory
+                            # first (U-05).
+                            recovery_dir = Path(
+                                tempfile.mkdtemp(prefix="updatepilot-recovery-")
+                            )
+                            manifest = preserve_recovery_artifacts(
+                                exc, recovery_dir, worktree
+                            )
+                            raise BumpError(
+                                f"{exc}；恢复点已保存：{manifest.parent}"
+                            ) from exc
                         gh.create_branch_and_commit(
                             worktree, planned.branch, planned.title, touched
                         )

@@ -100,13 +100,32 @@ def _git_head(repo_root: Any) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
+def _line_body(line: str) -> str:
+    for ending in ("\r\n", "\n", "\r"):
+        if line.endswith(ending):
+            return line[: -len(ending)]
+    return line
+
+
 def _snapshot_file(repo_root: Any, rel_file: str) -> tuple[list[str], str]:
+    """Snapshot raw file bytes: byte digest + lines decoded strictly as UTF-8.
+
+    The digest covers the exact bytes on disk (not a newline-normalized text view),
+    so the bumper can prove byte identity and preserve line endings. A file that is
+    not valid UTF-8 yields no line snapshot; the bumper rejects it before writing.
+    """
     try:
-        text = (Path(repo_root) / rel_file).read_text(encoding="utf-8", errors="replace")
+        raw = (Path(repo_root) / rel_file).read_bytes()
     except OSError:
         return [], ""
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return text.splitlines(), digest
+    digest = hashlib.sha256(raw).hexdigest()
+    bom = raw[:3] if raw.startswith(b"\xef\xbb\xbf") else b""
+    try:
+        text = raw[len(bom):].decode("utf-8")
+    except UnicodeDecodeError:
+        return [], digest
+    lines = [_line_body(line) for line in text.splitlines(keepends=True)]
+    return lines, digest
 
 
 def _apply_edit(

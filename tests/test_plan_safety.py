@@ -59,7 +59,7 @@ def test_plan_carries_scan_commit_original_lines_and_file_digest(tmp_path: Path)
 
     assert pr.scan_commit == head
     assert pr.original_lines["requirements.txt"][1] == "first==1.0.0"
-    expected = hashlib.sha256(b"first==1.0.0\nother==1.0.0\n").hexdigest()
+    expected = hashlib.sha256((repo / "requirements.txt").read_bytes()).hexdigest()
     assert pr.file_digests["requirements.txt"] == expected
 
 
@@ -145,6 +145,70 @@ def test_failed_replace_rolls_back_the_first_file(tmp_path: Path, monkeypatch) -
     assert (tmp_path / "b.txt").read_text(encoding="utf-8") == "b==1.0.0\n"
     assert not list(tmp_path.glob(".*.new-*"))
     assert not list(tmp_path.glob(".*.old-*"))
+
+
+def test_apply_edits_preserves_lf_and_mixed_bytes(tmp_path: Path) -> None:
+    bom = b"\xef\xbb\xbf"
+    raw = bom + b"pkg==1.0.0\r\nother==1.0.0\nthird==1.0.0\r\nlast==1.0.0"
+    (tmp_path / "requirements.txt").write_bytes(raw)
+    pr = _plan_one(tmp_path, "pkg")
+
+    apply_edits(tmp_path, pr)
+
+    assert (tmp_path / "requirements.txt").read_bytes() == (
+        bom + b"pkg==1.1.0\r\nother==1.0.0\nthird==1.0.0\r\nlast==1.0.0"
+    )
+
+
+def test_invalid_utf8_is_refused_without_changing_bytes(tmp_path: Path) -> None:
+    raw = b"# bad byte \xff\npkg==1.0.0\n"
+    (tmp_path / "requirements.txt").write_bytes(raw)
+    pr = _plan_one(tmp_path, "pkg")
+
+    with pytest.raises(BumpError, match=r"UTF-8|无损"):
+        apply_edits(tmp_path, pr)
+    assert (tmp_path / "requirements.txt").read_bytes() == raw
+
+
+def test_double_failure_preserves_original_copy_and_manifest(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from updatepilot import bumper
+    from updatepilot.bumper import RollbackIncompleteError, preserve_recovery_artifacts
+
+    (tmp_path / "a.txt").write_bytes(b"a==1.0.0\n")
+    (tmp_path / "b.txt").write_bytes(b"b==1.0.0\n")
+    config = _config(manifests=["a.txt", "b.txt"])
+    pr = plan_scan(tmp_path, config, _lookup(("a", "1.1.0"), ("b", "1.1.0"))).planned[0]
+
+    real_replace = bumper.os.replace
+    calls = {"n": 0}
+
+    def failing_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] in (2, 3):
+            raise OSError(f"injected failure {calls['n']}")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(bumper.os, "replace", failing_replace)
+    with pytest.raises(RollbackIncompleteError) as caught:
+        apply_edits(tmp_path, pr)
+
+    assert (tmp_path / "a.txt").read_bytes() == b"a==1.1.0\n"
+    assert (tmp_path / "b.txt").read_bytes() == b"b==1.0.0\n"
+    preserved = caught.value.preserved
+    assert preserved and preserved[0].is_file()
+    assert preserved[0].read_bytes() == b"a==1.0.0\n"
+    manifest = caught.value.manifest
+    assert manifest is not None and manifest.is_file()
+    assert str(preserved[0]) in str(caught.value)
+    assert str(manifest) in str(caught.value)
+
+    outside = tmp_path.parent / "recovery-copy"
+    copied_manifest = preserve_recovery_artifacts(caught.value, outside, tmp_path)
+    assert copied_manifest.is_file()
+    copied_backup = next(outside.glob("00-*"))
+    assert copied_backup.read_bytes() == b"a==1.0.0\n"
 
 
 # --------------------------------------------------------------------- CLI U-03
