@@ -17,7 +17,10 @@ A planned PR carries every file edit it needs, so the bumper is a dumb applier.
 
 from __future__ import annotations
 
+import hashlib
+import subprocess
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .blast import blast_radii
@@ -46,6 +49,10 @@ class PlannedPR:
     updates: list[Update]
     #: {file: {line: rendered_line}} — the bumper applies these verbatim.
     edits: dict[str, dict[int, str]] = field(default_factory=dict)
+    #: Scan provenance used by the bumper to reject stale plans (U-01).
+    scan_commit: str = ""
+    file_digests: dict[str, str] = field(default_factory=dict)
+    original_lines: dict[str, dict[int, str]] = field(default_factory=dict)
 
     def total_files(self) -> int:
         return len(self.edits)
@@ -68,9 +75,53 @@ def _branch_slug(name: str) -> str:
     return "".join(ch for ch in slug if ch.isalnum() or ch in "-._")
 
 
-def _apply_edit(pr: PlannedPR, pin: PinnedDependency, new_pin: str) -> None:
+@dataclass(slots=True)
+class _ScanContext:
+    """File snapshots taken when the plan was built (U-01)."""
+
+    scan_commit: str
+    files: dict[str, tuple[list[str], str]]
+
+
+def _git_head(repo_root: Any) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            check=False,
+        )
+    except OSError:
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _snapshot_file(repo_root: Any, rel_file: str) -> tuple[list[str], str]:
+    try:
+        text = (Path(repo_root) / rel_file).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return [], ""
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return text.splitlines(), digest
+
+
+def _apply_edit(
+    pr: PlannedPR, pin: PinnedDependency, new_pin: str, ctx: _ScanContext
+) -> None:
     lines = pr.edits.setdefault(pin.file, {})
-    lines[pin.line] = pin.render(new_pin)
+    rendered = pin.render(new_pin)
+    lines[pin.line] = rendered
+    file_lines, digest = ctx.files.get(pin.file, ([], ""))
+    pr.scan_commit = ctx.scan_commit
+    if digest:
+        pr.file_digests[pin.file] = digest
+    original = pin.line - 1
+    if 0 <= original < len(file_lines):
+        pr.original_lines.setdefault(pin.file, {})[pin.line] = file_lines[original]
 
 
 def plan_scan(
@@ -92,9 +143,11 @@ def plan_scan(
     errors: list[str] = []
 
     per_updates: list[Update] = []
+    files_needed: set[str] = set()
     for eco_name in config.enabled_ecosystems:
         eco = config.ecosystems[eco_name]
         pins = read_manifests(repo_root, eco_name, eco.manifests)
+        files_needed.update(pin.file for pin in pins)
         for pin in pins:
             if pin.name in {i.lower() for i in eco.ignore}:
                 skipped.append(f"{eco_name}: {pin.name} 在 ignore 名单")
@@ -142,19 +195,28 @@ def plan_scan(
     for update in per_updates:
         update.radius = radii.get(update.pin.name, 0)
 
+    ctx = _ScanContext(
+        scan_commit=_git_head(repo_root),
+        files={rel: _snapshot_file(repo_root, rel) for rel in sorted(files_needed)},
+    )
+
     majors = [u for u in per_updates if u.level == "major"]
     routines = [u for u in per_updates if u.level in ("minor", "patch", "other")]
     # Majors are isolated PRs, so each one is its own queue slot: widest first.
     majors.sort(key=lambda u: (-u.radius, u.pin.name, u.pin.file, u.pin.line))
 
     for update in majors:
-        planned.append(_single_pr(update, config))
+        planned.append(_single_pr(update, config, ctx))
 
     eco_cfg: dict[str, EcosystemConfig] = config.ecosystems
     for eco_name in config.enabled_ecosystems:
         eco = eco_cfg.get(eco_name, EcosystemConfig())
         if not eco.group_minor_patch:
-            planned.extend(_single_pr(u, config) for u in routines if u.pin.ecosystem == eco_name)
+            planned.extend(
+                _single_pr(u, config, ctx)
+                for u in routines
+                if u.pin.ecosystem == eco_name
+            )
             continue
         grouped = [u for u in routines if u.pin.ecosystem == eco_name]
         if not grouped:
@@ -167,7 +229,7 @@ def plan_scan(
             body_lines=[],
             updates=grouped,
         )
-        _fill_group_pr(pr, config)
+        _fill_group_pr(pr, config, ctx)
         planned.append(pr)
 
     # Ceiling last: keep the first N planned (majors first, then grouped routine),
@@ -182,7 +244,7 @@ def plan_scan(
     return ScanReport(planned=planned, deferred=deferred, skipped=skipped, errors=errors)
 
 
-def _single_pr(update: Update, config: BotConfig) -> PlannedPR:
+def _single_pr(update: Update, config: BotConfig, ctx: _ScanContext) -> PlannedPR:
     slug = _branch_slug(update.pin.name)
     level = update.level
     pr = PlannedPR(
@@ -228,11 +290,11 @@ def _single_pr(update: Update, config: BotConfig) -> PlannedPR:
         "本 PR 由 UpdatePilot 开出，并已附带完整文件 AI 审查（见下方评论）；",
         "合并决定仍由维护者做出。",
     ]
-    _apply_edit(pr, update.pin, update.latest)
+    _apply_edit(pr, update.pin, update.latest, ctx)
     return pr
 
 
-def _fill_group_pr(pr: PlannedPR, config: BotConfig) -> None:
+def _fill_group_pr(pr: PlannedPR, config: BotConfig, ctx: _ScanContext) -> None:
     names = sorted({u.pin.name for u in pr.updates})
     pr.branch = f"{config.branch_prefix}/{pr.ecosystem}/group-{_branch_slug('-'.join(names))[:40]}"
     pr.title = f"chore(deps): group {pr.ecosystem} minor/patch updates ({len(names)} packages)"
@@ -260,7 +322,7 @@ def _fill_group_pr(pr: PlannedPR, config: BotConfig) -> None:
         "合并决定仍由维护者做出。",
     ]
     for update in pr.updates:
-        _apply_edit(pr, update.pin, update.latest)
+        _apply_edit(pr, update.pin, update.latest, ctx)
 
 
 def fetch_latest_versions(
