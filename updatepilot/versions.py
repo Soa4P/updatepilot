@@ -179,6 +179,7 @@ def classify_update(current: str, latest: str, kind: str = "pep440") -> tuple[st
     if kind == "pep440":
         if new.is_prerelease():
             return None
+        assert new.pep is not None and cur.pep is not None  # parse() sets pep for pep440
         if not (new.pep > cur.pep):
             return None
     elif kind in ("npm", "cargo"):

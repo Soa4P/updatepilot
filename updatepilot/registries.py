@@ -123,6 +123,8 @@ def github_action_latest(action: str, token: str | None) -> str | None:
         headers["Authorization"] = f"Bearer {token}"
     url = _GH_TAGS.format(owner=urllib.parse.quote(owner), repo=urllib.parse.quote(repo))
     parsed = urllib.parse.urlparse(url)
+    if not parsed.hostname:
+        raise RegistryError(f"GitHub API URL missing hostname: {url!r}")
     request = urllib.request.Request(url, headers=headers)
     try:
         opener = _opener_for(parsed.hostname)
@@ -282,12 +284,17 @@ def github_latest_release_notes(slug: str, token: str | None) -> str | None:
         headers["Authorization"] = f"Bearer {token}"
     url = _GH_RELEASE.format(owner=urllib.parse.quote(owner), repo=urllib.parse.quote(repo))
     parsed = urllib.parse.urlparse(url)
+    if not parsed.hostname:
+        return None
     request = urllib.request.Request(url, headers=headers)
     try:
         opener = _opener_for(parsed.hostname)
         with opener.open(request, timeout=REQUEST_TIMEOUT) as response:
             raw = response.read(MAX_RESPONSE_BYTES)
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+    except (
+        urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError,
+        RegistryError,  # pre-flight: DNS failure or non-public address
+    ):
         return None  # notes are best-effort by contract
     try:
         body = json.loads(raw.decode("utf-8", "replace"))
