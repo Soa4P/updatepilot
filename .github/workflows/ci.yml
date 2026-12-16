@@ -22,4 +22,5 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
       - run: ruff check updatepilot tests
+      - run: mypy updatepilot
       - run: pytest -q
