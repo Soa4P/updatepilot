@@ -63,6 +63,94 @@ def test_plan_carries_scan_commit_original_lines_and_file_digest(tmp_path: Path)
     assert pr.file_digests["requirements.txt"] == expected
 
 
+def _git(where: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=where,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        shell=False,
+    )
+    return result.stdout.strip()
+
+
+def _repo_under_eol_policy(root: Path, *, autocrlf: str, newline: str) -> None:
+    """One committed manifest written with ``newline``, under one EOL policy.
+
+    This is the shape the audit reproduced: the scanning tree holds the bytes that
+    were written to it, while a worktree added later holds what ``git checkout``
+    produces under ``core.autocrlf`` for the same commit.
+    """
+    root.mkdir()
+    (root / "requirements.txt").write_bytes(
+        f"first==1.0.0{newline}other==1.0.0{newline}".encode()
+    )
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "test@example.com")
+    _git(root, "config", "user.name", "Test")
+    _git(root, "config", "core.autocrlf", autocrlf)
+    _git(root, "add", "requirements.txt")
+    _git(root, "commit", "-q", "-m", "init")
+
+
+def test_plan_also_records_the_digest_with_line_endings_folded(tmp_path: Path) -> None:
+    (tmp_path / "requirements.txt").write_bytes(b"first==1.0.0\r\nother==1.0.0\r\n")
+    pr = _plan_one(tmp_path)
+
+    # The raw-byte digest stays the primary identity; the folded one is what lets
+    # the bumper tell git's line-ending conversion apart from an edit.
+    assert pr.file_digests["requirements.txt"] == hashlib.sha256(
+        b"first==1.0.0\r\nother==1.0.0\r\n"
+    ).hexdigest()
+    assert pr.file_digests_folded["requirements.txt"] == hashlib.sha256(
+        b"first==1.0.0\nother==1.0.0\n"
+    ).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("autocrlf", "newline"),
+    [("true", "\n"), ("true", "\r\n"), ("false", "\n"), ("false", "\r\n")],
+)
+def test_a_fresh_worktree_with_other_line_endings_is_not_a_stale_plan(
+    tmp_path: Path, autocrlf: str, newline: str
+) -> None:
+    repo = tmp_path / "repo"
+    _repo_under_eol_policy(repo, autocrlf=autocrlf, newline=newline)
+    pr = _plan_one(repo)
+
+    # The scan happens in the first tree; the edit happens in a worktree of the
+    # same commit, which is what the CLI does for every PR.
+    worktree = tmp_path / "worktree"
+    _git(repo, "worktree", "add", "-q", "--detach", str(worktree), "HEAD")
+    assert _git(worktree, "rev-parse", "HEAD") == pr.scan_commit
+    checked_out = (worktree / "requirements.txt").read_bytes()
+    ending = b"\r\n" if b"\r\n" in checked_out else b"\n"
+
+    assert apply_edits(worktree, pr) == ["requirements.txt"]
+
+    # The edit lands, and keeps the line endings this tree was checked out with.
+    written = (worktree / "requirements.txt").read_bytes()
+    assert written == b"first==1.1.0" + ending + b"other==1.0.0" + ending
+
+
+def test_other_line_endings_do_not_hide_a_real_edit(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _repo_under_eol_policy(repo, autocrlf="true", newline="\n")
+    pr = _plan_one(repo)
+    worktree = tmp_path / "worktree"
+    _git(repo, "worktree", "add", "-q", "--detach", str(worktree), "HEAD")
+
+    # The endings differ from the scan *and* someone bumped another pin here.
+    edited = b"first==1.0.0\r\nother==2.0.0\r\n"
+    (worktree / "requirements.txt").write_bytes(edited)
+
+    with pytest.raises(PlanStaleError):
+        apply_edits(worktree, pr)
+    assert (worktree / "requirements.txt").read_bytes() == edited
+
+
 def test_stale_plan_does_not_touch_an_unrelated_dependency(tmp_path: Path) -> None:
     (tmp_path / "requirements.txt").write_text("first==1.0.0\n", encoding="utf-8")
     pr = _plan_one(tmp_path)

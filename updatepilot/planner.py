@@ -53,9 +53,25 @@ class PlannedPR:
     scan_commit: str = ""
     file_digests: dict[str, str] = field(default_factory=dict)
     original_lines: dict[str, dict[int, str]] = field(default_factory=dict)
+    #: {file: sha256 with every CRLF/CR folded to LF}. git rewrites line endings on
+    #: checkout (``core.autocrlf``, ``.gitattributes``), so one commit can sit in two
+    #: working trees with different bytes — the tree that was scanned and the fresh
+    #: worktree the edit is applied in. This digest is equal across those trees and
+    #: still differs for any real edit; the raw digest above stays the primary one.
+    file_digests_folded: dict[str, str] = field(default_factory=dict)
 
     def total_files(self) -> int:
         return len(self.edits)
+
+
+def fold_endings(raw: bytes) -> bytes:
+    """``CRLF`` and a lone ``CR`` read as ``LF``.
+
+    The only thing a checkout conversion changes is the line ending, so folding
+    them is exactly "the same text". Nothing else is normalised: a changed pin,
+    a moved line or a different character still produces different bytes.
+    """
+    return raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
 
 
 @dataclass
@@ -80,7 +96,8 @@ class _ScanContext:
     """File snapshots taken when the plan was built (U-01)."""
 
     scan_commit: str
-    files: dict[str, tuple[list[str], str]]
+    #: {file: (line bodies, raw-byte digest, digest with line endings folded)}
+    files: dict[str, tuple[list[str], str, str]]
 
 
 def _git_head(repo_root: Any) -> str:
@@ -107,25 +124,29 @@ def _line_body(line: str) -> str:
     return line
 
 
-def _snapshot_file(repo_root: Any, rel_file: str) -> tuple[list[str], str]:
-    """Snapshot raw file bytes: byte digest + lines decoded strictly as UTF-8.
+def _snapshot_file(repo_root: Any, rel_file: str) -> tuple[list[str], str, str]:
+    """Snapshot raw file bytes: two byte digests + lines decoded strictly as UTF-8.
 
-    The digest covers the exact bytes on disk (not a newline-normalized text view),
-    so the bumper can prove byte identity and preserve line endings. A file that is
-    not valid UTF-8 yields no line snapshot; the bumper rejects it before writing.
+    The first digest covers the exact bytes on disk (not a newline-normalized text
+    view), so the bumper can prove byte identity and preserve line endings. The
+    second folds line endings first, so the bumper can tell git's checkout
+    conversion apart from an edit when the plan is applied in another worktree.
+    A file that is not valid UTF-8 yields no line snapshot; the bumper rejects it
+    before writing.
     """
     try:
         raw = (Path(repo_root) / rel_file).read_bytes()
     except OSError:
-        return [], ""
+        return [], "", ""
     digest = hashlib.sha256(raw).hexdigest()
+    folded = hashlib.sha256(fold_endings(raw)).hexdigest()
     bom = raw[:3] if raw.startswith(b"\xef\xbb\xbf") else b""
     try:
         text = raw[len(bom):].decode("utf-8")
     except UnicodeDecodeError:
-        return [], digest
+        return [], digest, folded
     lines = [_line_body(line) for line in text.splitlines(keepends=True)]
-    return lines, digest
+    return lines, digest, folded
 
 
 def _apply_edit(
@@ -134,10 +155,12 @@ def _apply_edit(
     lines = pr.edits.setdefault(pin.file, {})
     rendered = pin.render(new_pin)
     lines[pin.line] = rendered
-    file_lines, digest = ctx.files.get(pin.file, ([], ""))
+    file_lines, digest, folded = ctx.files.get(pin.file, ([], "", ""))
     pr.scan_commit = ctx.scan_commit
     if digest:
         pr.file_digests[pin.file] = digest
+    if folded:
+        pr.file_digests_folded[pin.file] = folded
     original = pin.line - 1
     if 0 <= original < len(file_lines):
         pr.original_lines.setdefault(pin.file, {})[pin.line] = file_lines[original]

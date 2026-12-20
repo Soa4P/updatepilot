@@ -2,8 +2,12 @@
 
 Deliberately dumb: it writes exactly the lines the planner rendered (from the
 manifest reader's own spans), after checking that the plan still describes the
-files on disk. A plan carries the scan commit, each file's raw-byte sha256 and
-each original line; the bumper refuses to write when any of those drifted (U-01).
+files on disk. A plan carries the scan commit, each file's raw-byte sha256, the
+same digest with line endings folded, and each original line; the bumper refuses
+to write when any of those drifted (U-01). The folded digest exists because the
+plan is applied in a worktree checked out after the scan: git may have rewritten
+CRLF/LF on the way (``core.autocrlf``, ``.gitattributes``), which leaves the
+text — and every check below the digest — unchanged.
 Every replacement is pre-staged beside its target and committed with
 ``os.replace``; a failure at any point rolls previously replaced files back from
 their staged originals (U-02) — a half-applied change is worse than a skipped
@@ -35,7 +39,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .planner import PlannedPR
+from .planner import PlannedPR, fold_endings
 from .review import safe_join
 
 _BOM = b"\xef\xbb\xbf"
@@ -224,9 +228,20 @@ def apply_edits(repo_root: Path, pr: PlannedPR) -> list[str]:
         digest = hashlib.sha256(raw_bytes).hexdigest()
         expected_digest = pr.file_digests.get(rel_file)
         if expected_digest and digest != expected_digest:
-            raise PlanStaleError(
-                f"{rel_file} 在扫描后已变化（字节摘要不一致）；请重新扫描后再更新"
-            )
+            # The scan commit matched above, so this is the same blob — but git
+            # rewrites line endings on checkout (``core.autocrlf``,
+            # ``.gitattributes``), and the tree that was scanned can hold other
+            # bytes than the fresh worktree this edit is applied in. That is not an
+            # edit: compare again with every CRLF/CR folded to LF. A plan without
+            # the folded digest, or any other difference, is stale as before.
+            expected_folded = pr.file_digests_folded.get(rel_file, "")
+            if (
+                not expected_folded
+                or hashlib.sha256(fold_endings(raw_bytes)).hexdigest() != expected_folded
+            ):
+                raise PlanStaleError(
+                    f"{rel_file} 在扫描后已变化（字节摘要不一致）；请重新扫描后再更新"
+                )
         bom, text = _decode_lossless(raw_bytes, rel_file)
         lines = text.splitlines(keepends=True)
         original_map = pr.original_lines.get(rel_file, {})
